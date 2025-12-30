@@ -1,0 +1,144 @@
+#include <LovyanGFX.hpp>
+#include <IRremoteESP8266.h>
+#include <IRrecv.h>
+#include <IRsend.h>
+#include <IRutils.h>
+#include <vector>
+
+// --- 固定設定 ---
+const uint16_t kSendPin = 25; 
+const uint16_t kRecvPin = 32;
+
+IRrecv irrecv(kRecvPin);
+IRsend irsend(kSendPin);
+decode_results results;
+
+struct IRData {
+  String name; uint64_t code; uint16_t bits; decode_type_t type;
+};
+std::vector<IRData> irList;
+int currentTab = 0; 
+int scrollY = 0; 
+int lastTouchY = -1;
+String broMessage = "V27 FUSION READY!";
+
+// 液晶設定 (ピン27等を含む以前の構成を維持)
+class LGFX : public lgfx::LGFX_Device {
+  lgfx::Panel_ST7796 _p; lgfx::Bus_SPI _b; lgfx::Light_PWM _l; lgfx::Touch_XPT2046 _t;
+public:
+  LGFX(void) {
+    { auto cfg = _b.config(); cfg.spi_host = VSPI_HOST; cfg.spi_mode = 0; cfg.freq_write = 40000000; cfg.pin_sclk = 14; cfg.pin_mosi = 13; cfg.pin_miso = 12; cfg.pin_dc = 21; _b.config(cfg); _p.setBus(&_b); }
+    { auto cfg = _p.config(); cfg.pin_cs = 15; cfg.pin_rst = 22; cfg.pin_busy = -1; cfg.panel_width = 320; cfg.panel_height = 480; _p.config(cfg); }
+    { auto cfg = _l.config(); cfg.pin_bl = 27; cfg.freq = 44100; _l.config(cfg); _p.setLight(&_l); }
+    { auto cfg = _t.config(); cfg.x_min = 3800; cfg.x_max = 200; cfg.y_min = 200; cfg.y_max = 3800; cfg.pin_int = -1; cfg.bus_shared = false; cfg.spi_host = VSPI_HOST; cfg.pin_sclk = 14; cfg.pin_mosi = 13; cfg.pin_miso = 12; cfg.pin_cs = 17; _t.config(cfg); _p.setTouch(&_t); }
+    setPanel(&_p);
+  }
+};
+LGFX lcd;
+
+void drawBlobman(int x, int y, String eye, String mouth) {
+  lcd.fillRect(x-40, y-80, 80, 15, TFT_WHITE);
+  lcd.fillRect(x-40, y-65, 15, 65, TFT_WHITE);
+  lcd.fillRect(x+25, y-65, 15, 65, TFT_WHITE);
+  lcd.fillRect(x-40, y, 80, 15, TFT_WHITE);
+  lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+  lcd.setTextSize(2);
+  lcd.drawString(eye, x-15, y-45);
+  lcd.drawString(mouth, x-15, y-20);
+}
+
+void drawUI() {
+  lcd.startWrite();
+  lcd.fillScreen(TFT_BLACK);
+  lcd.drawFastHLine(0, 40, 320, TFT_WHITE);
+  if (currentTab == 0) {
+    lcd.drawCenterString("BLOBMAN CONTROL", 160, 10);
+    drawBlobman(160, 240, "O O", "---");
+    lcd.drawRect(60, 340, 200, 50, TFT_WHITE);
+    lcd.drawCenterString("SCAN SIGNAL", 160, 355);
+  } else {
+    lcd.drawCenterString("[ SIGNAL LIST ]", 160, 10);
+    for (int i = 0; i < (int)irList.size(); i++) {
+      int itemY = 80 + (i * 65) + scrollY;
+      if (itemY > 40 && itemY < 400) {
+        lcd.drawRect(10, itemY, 180, 50, TFT_WHITE);
+        lcd.drawString(irList[i].name, 20, itemY + 15);
+        lcd.fillRect(200, itemY, 105, 50, TFT_RED);
+        lcd.drawCenterString("KICK", 252, itemY + 15);
+      }
+    }
+    lcd.fillRect(0, 410, 320, 70, TFT_BLACK);
+    lcd.drawFastHLine(0, 410, 320, TFT_WHITE);
+    lcd.drawRect(210, 420, 100, 50, TFT_WHITE);
+    lcd.drawCenterString("BACK", 260, 435);
+  }
+  lcd.drawString("bro: " + broMessage, 10, 455);
+  lcd.endWrite();
+}
+
+void setup() {
+  irrecv.enableIRIn();
+  irsend.begin();
+  
+  // 初期リスト (Blobman Kick 関連)
+  irList.push_back({"SONY KICK", 0xA90, 12, SONY});
+  irList.push_back({"SONY VOL+", 0x490, 12, SONY});
+  
+  lcd.init();
+  lcd.setRotation(0);
+  uint16_t calibrateData[8] = { 250, 3600, 250, 250, 3600, 3600, 3600, 250 };
+  lcd.setTouchCalibrate(calibrateData);
+  drawUI();
+}
+
+void loop() {
+  uint16_t tx, ty;
+  if (lcd.getTouch(&tx, &ty)) {
+    if (currentTab == 0) {
+      if (tx > 60 && tx < 260 && ty > 340 && ty < 390) {
+        while(irrecv.decode(&results)) { irrecv.resume(); }
+        irrecv.resume();
+        broMessage = "SCANNING..."; drawUI();
+        unsigned long start = millis();
+        while(millis() - start < 5000) {
+          if (irrecv.decode(&results)) {
+            irList.push_back({"NEW_" + String(irList.size()), results.value, results.bits, results.decode_type});
+            broMessage = "CAPTURED!"; drawUI(); delay(1000);
+            currentTab = 1; scrollY = 0; drawUI();
+            return;
+          }
+        }
+        broMessage = "TIMEOUT"; drawUI();
+      }
+    } else {
+      if (tx > 210 && ty > 420) {
+        currentTab = 0;
+        drawUI(); delay(200); return;
+      }
+      lastTouchY = -1;
+      for (int i = 0; i < (int)irList.size(); i++) {
+        int itemY = 80 + (i * 65) + scrollY;
+        if (ty >= itemY - 5 && ty <= itemY + 55) {
+          irsend.send(irList[i].type, irList[i].code, irList[i].bits);
+          irrecv.enableIRIn();
+          lcd.fillRect(200, itemY, 105, 50, TFT_GREEN);
+          lcd.drawCenterString("SEND", 252, itemY + 15);
+          broMessage = "KICK: " + irList[i].name;
+          delay(200);
+          drawUI();
+          return;
+        }
+      }
+      if (lastTouchY != -1) {
+        int move = ty - lastTouchY;
+        if (abs(move) > 2) {
+          scrollY += move;
+          drawUI();
+        }
+      }
+      lastTouchY = ty;
+    }
+  } else {
+    lastTouchY = -1;
+  }
+}
